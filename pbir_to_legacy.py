@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Convertit un rapport PBIR (Report/definition/) en format legacy (Report/Layout)
-et reconstruit un .pbix compatible Power BI Report Server.
+"""Experimental PBIR to legacy PBIX converter for Power BI Report Server.
 
-Usage: python3 pbir_to_legacy.py <dossier_extrait_pbir> <sortie.pbix>
+Extract the entire source PBIX as a ZIP into a directory first.
+Usage: python3 pbir_to_legacy.py <extracted_pbix_folder> <new_output.pbix>
+
+Page-level filters and visual interactions require manual review and restoration.
 """
 import json
 import os
@@ -33,15 +34,6 @@ def compact(obj):
 
 # ---------------------------------------------------------------- fields ----
 
-def source_of(kind_obj):
-    expr = kind_obj.get("Expression", {})
-    if "SourceRef" in expr:
-        return expr["SourceRef"]
-    if "Hierarchy" in expr:
-        return expr["Hierarchy"].get("Expression", {}).get("SourceRef", {})
-    return {}
-
-
 def entity_key(src):
     return (src.get("Entity"), src.get("Schema"))
 
@@ -65,21 +57,26 @@ def sort_entries(sort_def):
 
 
 def collect_entities(qs, sort_def, alias_map):
-    def add(kind_obj):
-        if isinstance(kind_obj, dict):
-            src = source_of(kind_obj)
+    def visit(node):
+        if isinstance(node, dict):
+            src = node.get("SourceRef")
             if isinstance(src, dict) and "Entity" in src:
                 key = entity_key(src)
                 if key not in alias_map:
-                    alias_map[key] = "e%d" % len(alias_map)
+                    alias_map[key] = f"e{len(alias_map)}"
 
-    for roleobj in (qs or {}).values():
-        for p in (roleobj or {}).get("projections", []):
-            for kind_obj in (p.get("field") or {}).values():
-                add(kind_obj)
-    for s in sort_entries(sort_def):
-        for kind_obj in (s.get("field") or {}).values():
-            add(kind_obj)
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    for role in (qs or {}).values():
+        for projection in (role or {}).get("projections", []):
+            visit(projection.get("field"))
+
+    for entry in sort_entries(sort_def):
+        visit(entry.get("field"))
 
 
 def build_prototype_query(qs, sort_def, alias_map):
@@ -407,45 +404,46 @@ def build_layout(src_root):
 
 
 def build_pbix(src, dst, layout):
-    tmp_dir = "/tmp/opencode/pbir_build"
-    os.makedirs(tmp_dir, exist_ok=True)
-    layout_path = os.path.join(tmp_dir, "Layout")
-    with open(layout_path, "w", encoding="utf-16-le") as f:
-        f.write(json.dumps(layout, ensure_ascii=False, separators=(",", ":")))
-
     ct_path = os.path.join(src, "[Content_Types].xml")
     with open(ct_path, encoding="utf-8-sig") as f:
-        ct = f.read()
-    if "/Report/Layout" not in ct:
-        ct = ct.replace(
+        content_types = f.read()
+    if "/Report/Layout" not in content_types:
+        content_types = content_types.replace(
             "</Types>",
             '<Override PartName="/Report/Layout" '
             'ContentType="application/json" /></Types>')
-    ct_out = os.path.join(tmp_dir, "content_types.xml")
-    with open(ct_out, "w", encoding="utf-8") as f:
-        f.write(ct)
 
-    if os.path.exists(dst):
+    layout_bytes = compact(layout).encode("utf-16-le")
+    package_files = [
+        "Version", "Settings", "Metadata", "Connections",
+        "DataModel", "DiagramLayout", "SecurityBindings",
+    ]
+    report_root = os.path.join(src, "Report")
+
+    # Exclusive creation protects existing files, even if another process
+    # creates the output after the initial check in main().
+    output = open(dst, "xb")
+    try:
+        with output, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", content_types)
+            for name in package_files:
+                path = os.path.join(src, name)
+                if os.path.isfile(path):
+                    archive.write(path, name)
+
+            archive.writestr("Report/Layout", layout_bytes)
+            for root, dirs, files in os.walk(report_root):
+                if root == report_root:
+                    dirs[:] = [name for name in dirs if name != "definition"]
+                dirs.sort()
+                for name in sorted(files):
+                    path = os.path.join(root, name)
+                    entry = os.path.relpath(path, src).replace(os.sep, "/")
+                    if entry != "Report/Layout":
+                        archive.write(path, entry)
+    except BaseException:
         os.remove(dst)
-    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(ct_out, "[Content_Types].xml")
-        for name in ["Version", "Settings", "Metadata", "Connections",
-                     "DiagramLayout", "SecurityBindings"]:
-            p = os.path.join(src, name)
-            if os.path.exists(p):
-                z.write(p, name)
-        z.write(layout_path, "Report/Layout")
-        report_root = os.path.join(src, "Report")
-        for root, dirs, files in os.walk(report_root):
-            dirs.sort()
-            for fn in sorted(files):
-                full = os.path.join(root, fn)
-                rel = os.path.relpath(full, src)
-                if rel == os.path.join("Report", "Layout"):
-                    continue
-                if rel.startswith(os.path.join("Report", "definition")):
-                    continue
-                z.write(full, rel)
+        raise
 
 
 def main():
@@ -453,12 +451,21 @@ def main():
         print(__doc__)
         sys.exit(1)
     src, dst = sys.argv[1], sys.argv[2]
+    if os.path.lexists(dst):
+        sys.exit(f"Output already exists: {dst}. Choose a new filename.")
+    if not os.path.isfile(os.path.join(src, "Report", "definition", "report.json")):
+        sys.exit("Input must be the extracted PBIX folder containing Report/definition.")
+
     layout = build_layout(src)
-    build_pbix(src, dst, layout)
+    try:
+        build_pbix(src, dst, layout)
+    except FileExistsError:
+        sys.exit(f"Output already exists: {dst}. Choose a new filename.")
     n_secs = len(layout["sections"])
     n_vcs = sum(len(s["visualContainers"]) for s in layout["sections"])
     print("OK -> %s" % dst)
     print("sections: %d | visualContainers: %d" % (n_secs, n_vcs))
+    print("Review page filters and visual interactions against the original report.")
 
 
 if __name__ == "__main__":
